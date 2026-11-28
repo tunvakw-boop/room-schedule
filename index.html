@@ -731,9 +731,12 @@ function renderCalendar() {
       // Already sorted in dbToJs, but ensure here too
       const sortedRooms = [...b.rooms].sort((x, y) => x - y);
       const hasPerRoomBeds = b.extraBedsPerRoom && Object.keys(b.extraBedsPerRoom).length > 0;
+      const expectedRms = (b.extraInfo && b.extraInfo.no_of_rooms) ? parseInt(b.extraInfo.no_of_rooms) : 0;
+      const mismatchRms = expectedRms > 0 && expectedRms > sortedRooms.length;
+      const mismatchTag = mismatchRms ? ' (จัด ' + sortedRooms.length + '/' + expectedRms + ')' : '';
       const roomStr = sortedRooms.length > 3
-        ? sortedRooms.length + ' ห้อง'
-        : 'ห้อง ' + (hasPerRoomBeds ? formatRoomsWithBeds(sortedRooms, b.extraBedsPerRoom) : sortedRooms.join(','));
+        ? sortedRooms.length + ' ห้อง' + mismatchTag
+        : 'ห้อง ' + (hasPerRoomBeds ? formatRoomsWithBeds(sortedRooms, b.extraBedsPerRoom) : sortedRooms.join(',')) + mismatchTag;
       const legacyBed = (!hasPerRoomBeds && b.extraBeds > 0) ? ' 🛏' + b.extraBeds : '';
       const noteTxt = visibleNotes(b);
       pill.innerHTML = '<div class="pill-main">' + escapeHtml(roomStr + ' ' + b.name + legacyBed) + '</div>' +
@@ -975,7 +978,8 @@ function openQuickAssign(bookingId) {
     '<div class="name">' + guestEmoji + ' ' + escapeHtml(b.name) + ' ' + sourceTag + '</div>' +
     (b.roomType ? '<div class="meta">📋 <strong>' + escapeHtml(b.roomType) + '</strong></div>' : '') +
     '<div class="meta">📅 ' + dateStr + ' · ' + nights + ' คืน</div>' +
-    (adults || noOfRooms > 1 ? '<div class="meta">' + (noOfRooms > 1 ? noOfRooms + ' ห้อง · ' : '') + adults + '</div>' : '') +
+    (noOfRooms > 1 ? '<div class="meta" style="color:#d35400;font-weight:700;font-size:14px">🔢 ต้องจัด ' + noOfRooms + ' ห้อง' + (adults ? ' · ' + adults : '') + '</div>'
+      : (adults ? '<div class="meta">' + adults + '</div>' : '')) +
     (country ? '<div class="meta">' + country + '</div>' : '') +
     (specialReqModal ? '<div class="meta" style="color:#8e44ad">💬 ' + escapeHtml(specialReqModal) + '</div>' : '') +
     (visibleNotes(b) ? '<div class="meta" style="margin-top:6px;font-style:italic">หมายเหตุ❗️ ' + escapeHtml(visibleNotes(b)) + '</div>' : '');
@@ -992,12 +996,32 @@ function openQuickAssign(bookingId) {
     chip.onclick = () => {
       chip.classList.toggle('selected');
       checkQuickAssignConflicts();
+      updateQuickAssignCounter();
     };
     grid.appendChild(chip);
   });
 
   document.getElementById('quickAssignAlert').innerHTML = '';
   document.getElementById('quickAssignModal').classList.add('show');
+  updateQuickAssignCounter();
+}
+
+// อัพเดต counter "เลือกแล้ว X / N ห้อง" ที่ปุ่ม save
+function updateQuickAssignCounter() {
+  const b = bookings.find(x => x.id === quickAssignBookingId);
+  if (!b) return;
+  const selected = document.querySelectorAll('#quickAssignRooms .room-chip.selected').length;
+  const expected = (b.extraInfo && b.extraInfo.no_of_rooms) ? parseInt(b.extraInfo.no_of_rooms) : 0;
+  const btn = document.getElementById('quickAssignSaveBtn');
+  if (expected > 1) {
+    const diff = expected - selected;
+    const mark = diff === 0 ? '✅' : (diff > 0 ? '⚠️' : '❗');
+    btn.innerHTML = '💾 บันทึก (เลือก ' + selected + '/' + expected + ' ห้อง ' + mark + ')';
+    btn.style.background = diff === 0 ? '#27ae60' : (diff > 0 ? '#e67e22' : '#e74c3c');
+  } else {
+    btn.innerHTML = '💾 บันทึก + Confirm (' + selected + ' ห้อง)';
+    btn.style.background = '';
+  }
 }
 
 function closeQuickAssign() {
@@ -1041,6 +1065,18 @@ async function quickAssignSave() {
     .sort((a, b) => a - b);
   if (rooms.length === 0) return showToast('กรุณาเลือกห้องอย่างน้อย 1 ห้อง', 'error');
 
+  // ตรวจสอบจำนวนห้องที่คาดหวัง vs ที่จัด
+  const b = bookings.find(x => x.id === quickAssignBookingId);
+  const expected = (b && b.extraInfo && b.extraInfo.no_of_rooms) ? parseInt(b.extraInfo.no_of_rooms) : 0;
+  let newStatus = 'confirmed';
+  if (expected > 0 && rooms.length < expected) {
+    const remain = expected - rooms.length;
+    if (!confirm('⚠️ ใบจองต้องการ ' + expected + ' ห้อง แต่คุณจัดไป ' + rooms.length + ' ห้อง\nยังเหลือ ' + remain + ' ห้องที่ต้องจัดภายหลัง\n\nบันทึกไปก่อน (ยังอยู่ในสถานะรอจัดห้อง)?')) return;
+    newStatus = 'pending';  // จัดไม่ครบ → ยังอยู่ในรอจัดห้อง
+  } else if (expected > 0 && rooms.length > expected) {
+    if (!confirm('ℹ️ ใบจองต้องการ ' + expected + ' ห้อง แต่คุณจัดไป ' + rooms.length + ' ห้อง (เกิน ' + (rooms.length - expected) + ' ห้อง)\n\nบันทึกต่อ?')) return;
+  }
+
   const btn = document.getElementById('quickAssignSaveBtn');
   btn.disabled = true;
   btn.textContent = '⏳ กำลังบันทึก...';
@@ -1048,7 +1084,7 @@ async function quickAssignSave() {
   try {
     const { error } = await sb.from('room_schedule').update({
       rooms: rooms,
-      status: 'confirmed'
+      status: newStatus
     }).eq('id', quickAssignBookingId);
     if (error) throw error;
     showToast('จัดห้องเรียบร้อย ✓ Confirmed', 'success');
@@ -1164,12 +1200,17 @@ function renderBookingList() {
                       b.status === 'cancelled' ? 'cancelled' :
                       isC ? 'conflict' : statusClass;
     const bedsMap = b.extraBedsPerRoom || {};
+    const expectedN = (b.extraInfo && b.extraInfo.no_of_rooms) ? parseInt(b.extraInfo.no_of_rooms) : 0;
+    const mismatchN = expectedN > 0 && expectedN > sortedRooms.length;
+    const mismatchWarn = mismatchN
+      ? '<span class="room-tag" style="background:#fff3cd;color:#8b6000">⚠️ จัดแล้ว ' + sortedRooms.length + '/' + expectedN + ' ห้อง — ยังเหลือ ' + (expectedN - sortedRooms.length) + '</span>'
+      : '';
     const roomsHtml = sortedRooms.length > 0
       ? sortedRooms.map(r => {
           const bed = bedsMap[r] || 0;
           return '<span class="room-tag">ห้อง ' + r + (bed > 0 ? ' 🛏' + bed : '') + '</span>';
-        }).join('')
-      : '<span class="room-tag" style="background:#f9e79f;color:#7d6608">⚠️ ยังไม่จัดห้อง</span>';
+        }).join('') + mismatchWarn
+      : '<span class="room-tag" style="background:#f9e79f;color:#7d6608">⚠️ ยังไม่จัดห้อง' + (expectedN > 0 ? ' (ต้องจัด ' + expectedN + ' ห้อง)' : '') + '</span>';
     const guestCount  = (b.extraInfo && b.extraInfo.no_of_adults)  ? b.extraInfo.no_of_adults + ' ผู้ใหญ่' : '';
     const noOfRooms   = (b.extraInfo && b.extraInfo.no_of_rooms > 1) ? b.extraInfo.no_of_rooms + ' ห้อง' : '';
     const extraBedAg  = (b.extraInfo && b.extraInfo.no_of_extra_beds > 0) ? '🛏 เตียงเสริม ' + b.extraInfo.no_of_extra_beds : '';
